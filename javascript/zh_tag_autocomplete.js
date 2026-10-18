@@ -3,7 +3,7 @@
 (() => {
     "use strict";
 
-    const DATA_URL = "/zh_tag_autocomplete/tags.json";
+    const DATA_URL = "./zh_tag_autocomplete/tags.json";
     const CAT_NAME = { 0: "通用", 1: "画师", 3: "作品", 4: "角色", 5: "元" };
     const CJK = /[㐀-鿿豈-﫿]/;
     const SEP = /[,，、\n]/;
@@ -147,7 +147,7 @@
         text = text.trim();
         if (!text || !opt("zhtac_google_translate", true)) return Promise.resolve(null);
         if (gtCache.has(text)) return gtCache.get(text);
-        const p = fetch(`/zh_tag_autocomplete/translate?q=${encodeURIComponent(text)}`)
+        const p = fetch(`./zh_tag_autocomplete/translate?q=${encodeURIComponent(text)}`)
             .then((r) => (r.ok ? r.json() : null))
             .then((j) => {
                 const t = j && j.text ? j.text.trim().replace(/[.。]+$/, "").toLowerCase() : null;
@@ -481,7 +481,7 @@
         while (zhActive < 3 && zhQueue.length) {
             const text = zhQueue.shift();
             zhActive++;
-            fetch(`/zh_tag_autocomplete/translate?to=zh&q=${encodeURIComponent(text)}`)
+            fetch(`./zh_tag_autocomplete/translate?to=zh&q=${encodeURIComponent(text)}`)
                 .then((r) => (r.ok ? r.json() : null))
                 .catch(() => null)
                 .then((j) => {

@@ -130,7 +130,7 @@ def on_ui_settings():
     add("zhtac_enabled", True, "启用中文标签补全")
     add("zhtac_max_results", 12, "候选数量上限", gr.Slider, {"minimum": 5, "maximum": 50, "step": 1})
     add("zhtac_replace_underscores", True, "插入时把下划线替换为空格（如 long_hair → long hair）")
-    add("zhtac_escape_parentheses", True, "插入时转义括号（如 saber_(fate) → saber \(fate\)）")
+    add("zhtac_escape_parentheses", True, r"插入时转义括号（如 saber_(fate) → saber \(fate\)）")
     add("zhtac_append_comma", True, "插入后自动追加逗号")
     add("zhtac_english_search", "自动", "输入英文时也弹出补全（自动：已装 tagcomplete 时交给它处理）",
         gr.Radio, {"choices": ["自动", "开启", "关闭"]})
