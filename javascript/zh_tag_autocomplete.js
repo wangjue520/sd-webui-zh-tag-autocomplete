@@ -182,11 +182,17 @@
     }
 
     // 中文词 → 最佳标签（用于一键翻译）
+    // 预览每次输入都会刷新，查过的词缓存起来，避免反复全表搜索
+    const bestCache = new Map();
     function bestTagFor(term) {
         const exact = byZh.get(term);
         if (exact) return exact.reduce((a, b) => (b.count > a.count ? b : a));
-        const r = search(term, 1)[0];
-        return r && r.score <= 2 ? r.e : null;
+        const key = opt("zhtac_include_artists", true) + "|" + term;
+        if (!bestCache.has(key)) {
+            const r = search(term, 1)[0];
+            bestCache.set(key, r && r.score <= 2 ? r.e : null);
+        }
+        return bestCache.get(key);
     }
 
     // ---------- 标签格式化 ----------
@@ -203,9 +209,14 @@
     }
 
     // 拆出权重语法：(xxx:1.2) / [xxx] / {xxx}
+    // 转义的 \) 和标签自带的括号（如 ariko_(aaaaarik)）不算权重括号
     function splitWeight(seg) {
-        const m = seg.match(/^(\s*[(\[{]*)(.*?)((?::[\d.]+)?[)\]}]*\s*)$/s);
-        return m ? [m[1], m[2], m[3]] : ["", seg, ""];
+        const m = seg.match(/^(\s*[(\[{]*)(.*?)((?<!\\)(?::[\d.]+)?[)\]}]*\s*)$/s);
+        if (!m) return ["", seg, ""];
+        let [, pre, core, post] = m;
+        let open = (core.match(/(?<!\\)\(/g) || []).length - (core.match(/(?<!\\)\)/g) || []).length;
+        while (open > 0 && post[0] === ")") { core += ")"; post = post.slice(1); open--; }
+        return [pre, core, post];
     }
 
     function formatCount(n) {
@@ -396,6 +407,236 @@
 
     // ---------- 中文预览 ----------
 
+    // 不在 Danbooru 里、但提示词常用的质量/分级/年代词
+    const META_ZH = {
+        masterpiece: "杰作", best_quality: "最佳质量", amazing_quality: "极佳质量", great_quality: "很好的质量",
+        high_quality: "高质量", good_quality: "良好质量", normal_quality: "普通质量", medium_quality: "中等质量",
+        low_quality: "低质量", bad_quality: "差质量", worst_quality: "最差质量",
+        very_aesthetic: "非常美观", aesthetic: "美观", displeasing: "不美观", very_displeasing: "非常不美观",
+        very_awa: "非常美观(awa)", ultra_detailed: "超精细", extremely_detailed: "极其精细", best_aesthetic: "最佳美感",
+        safe: "分级:安全", general: "分级:全年龄", sensitive: "分级:敏感", questionable: "分级:存疑",
+        explicit: "分级:露骨", nsfw: "成人内容", sfw: "非成人内容",
+        rating_safe: "分级:安全", rating_general: "分级:全年龄", rating_sensitive: "分级:敏感",
+        rating_questionable: "分级:存疑", rating_explicit: "分级:露骨",
+        newest: "年代:最新", recent: "年代:近期", mid: "年代:中期", early: "年代:早期", old: "年代:久远",
+        source_anime: "来源:动画", source_cartoon: "来源:卡通", source_manga: "来源:漫画",
+        source_furry: "来源:兽人", source_pony: "来源:小马",
+    };
+
+    // 英文片段 → {label, cls, title}；返回 null 表示需要机器翻译
+    function describeEnglish(core) {
+        let text = core.replace(/[.。!！?？;；]+$/, "").trim(); // 自然语言句末标点
+        let artist = false;
+        if (text.startsWith("@")) { artist = true; text = text.slice(1).trim(); } // Anima 等模型的画师写法
+        const key = normalizeTag(text);
+        if (META_ZH[key]) return { label: META_ZH[key], cls: "zhtac-meta", title: core };
+        let m = key.match(/^score_(\d)(_up)?$/);
+        if (m) return { label: `评分${m[1]}${m[2] ? "以上" : ""}`, cls: "zhtac-meta", title: core };
+        m = key.match(/^year_(\d{4})$/);
+        if (m) return { label: `${m[1]}年`, cls: "zhtac-meta", title: core };
+        const e = byTag.get(key) || aliasTag(key, artist);
+        if (e && (e.cat === 1 || artist)) {
+            return { label: `画师 ${e.zh || readableTag(e.tag)}`, cls: "zhtac-artist", title: e.note || e.tag };
+        }
+        if (e && e.zh) return { label: e.zh, cls: "", title: e.note || e.tag };
+        if (artist) return { label: `画师 ${text}`, cls: "zhtac-artist", title: core };
+        return null;
+    }
+
+    function readableTag(tag) {
+        return tag.replace(/_/g, " ");
+    }
+
+    // 别名 → 标签（如 hires → highres），结果缓存；画师别名太杂（"a" 都是某画师的别名），只在 @ 写法时查
+    const aliasCache = new Map();
+    function aliasTag(key, artist) {
+        const ck = (artist ? "@" : "") + key;
+        if (!aliasCache.has(ck)) {
+            const r = searchEnglish(key, true).filter((x) => x.score === 1 && x.hit === key && (x.e.cat === 1) === artist)
+                .sort((a, b) => b.e.count - a.e.count)[0];
+            aliasCache.set(ck, r ? r.e : null);
+        }
+        return aliasCache.get(ck);
+    }
+
+    // 预览用的英译中（经后端，引擎与中译英相同），最多同时 3 个请求
+    const zhDone = new Map(); // 英文 → 中文
+    const zhPending = new Set();
+    const zhFailed = new Map(); // 英文 → 失败时间，30 秒后再试
+    const zhQueue = [];
+    let zhActive = 0;
+
+    function previewTranslateEnabled() {
+        return opt("zhtac_preview_translate", true);
+    }
+
+    function requestZh(text) {
+        if (zhDone.has(text) || zhPending.has(text) || Date.now() - (zhFailed.get(text) || 0) < 30000) return;
+        zhPending.add(text);
+        zhQueue.push(text);
+        pumpZh();
+    }
+
+    function pumpZh() {
+        while (zhActive < 3 && zhQueue.length) {
+            const text = zhQueue.shift();
+            zhActive++;
+            fetch(`/zh_tag_autocomplete/translate?to=zh&q=${encodeURIComponent(text)}`)
+                .then((r) => (r.ok ? r.json() : null))
+                .catch(() => null)
+                .then((j) => {
+                    const t = j && j.text ? j.text.trim().replace(/[。.]+$/, "") : "";
+                    if (t) zhDone.set(text, t);
+                    else zhFailed.set(text, Date.now());
+                    zhPending.delete(text);
+                    zhActive--;
+                    pumpZh();
+                    if (t) refreshPreviews();
+                });
+        }
+    }
+
+    // 把提示词拆成片段，记录每段在原文中的位置，供显示和删除使用
+    // item: {start, end, delStart, delEnd, core, kind: "text" | "extra", afterExtra}
+    function parsePrompt(text) {
+        const items = [];
+        const segRe = /[^,，、\n]+/g;
+        let m;
+        while ((m = segRe.exec(text))) {
+            const segStart = m.index, seg = m[0];
+            const pushText = (from, to, afterExtra) => {
+                const piece = seg.slice(from, to);
+                if (!piece.trim()) return;
+                const s = segStart + from + (piece.length - piece.trimStart().length);
+                const e = segStart + from + piece.trimEnd().length;
+                const [pre, core, post] = splitWeight(text.slice(s, e));
+                const cs = s + pre.length + (core.length - core.trimStart().length);
+                const ce = cs + core.trim().length;
+                // 权重括号在本段内配对时连括号一起删，否则（如 "(a, b:1.2)" 被逗号拆开）只删词本身
+                const opens = (pre.match(/[(\[{]/g) || []).length, closes = (post.match(/[)\]}]/g) || []).length;
+                const whole = opens === closes;
+                items.push({ kind: "text", core: core.trim(), start: s, end: e, delStart: whole ? s : cs, delEnd: whole ? e : ce, afterExtra });
+            };
+            const blockRe = /<[^<>]*>/g;
+            let last = 0, b;
+            while ((b = blockRe.exec(seg))) {
+                pushText(last, b.index);
+                const s = segStart + b.index, e = s + b[0].length;
+                items.push({ kind: "extra", core: b[0], start: s, end: e, delStart: s, delEnd: e });
+                last = b.index + b[0].length;
+            }
+            pushText(last, seg.length, last > 0);
+        }
+        return items;
+    }
+
+    function chipFor(item) {
+        const core = item.core.replace(PINYIN_RESIDUE, "");
+        if (item.kind === "extra") {
+            const m = core.match(/^<\s*([^:>]+):([^:>]*)(?::([^>]*))?>$/);
+            const type = m ? m[1].trim().toLowerCase() : "";
+            const name = type === "lora" || type === "lyco" ? "LoRA" : m ? m[1].trim() : "";
+            return { label: m ? `${name} ${m[2].trim()}${m[3] ? " ×" + m[3].trim() : ""}` : core, cls: "zhtac-extra", title: core };
+        }
+        if (core.toUpperCase() === "BREAK") return { label: "分段 BREAK", cls: "zhtac-extra", title: "BREAK" };
+        if (CJK.test(core)) {
+            const e = bestTagFor(core);
+            const target = e ? e.tag : gtDone.get(core) || (opt("zhtac_google_translate", true) ? "机器翻译" : "?");
+            return { label: `${core} → ${target}`, cls: "zhtac-pending", title: `点“中→英”或按 ${opt("zhtac_translate_hotkey", "Alt+T")} 转换` };
+        }
+        const d = describeEnglish(core);
+        if (d) return d;
+        // 紧跟在 LoRA 后面的词（如 "<lora:x:1>Kani2reR"）是触发词，不翻译
+        if (item.afterExtra) return { label: `触发词 ${core}`, cls: "zhtac-extra", title: core };
+        // 字典里没有：数字、语法片段原样显示，其余交给机器翻译
+        if (/[a-z]{2}/i.test(core) && !/[<>:]/.test(core) && previewTranslateEnabled()) {
+            const zh = zhDone.get(core);
+            if (zh) return { label: zh, cls: "zhtac-mt", title: `机器翻译：${core}` };
+            requestZh(core);
+            return { label: `${core} …`, cls: "zhtac-unknown", title: "正在翻译" };
+        }
+        return { label: core, cls: "zhtac-unknown", title: "" };
+    }
+
+    // 删除 [s, e) 并顺带删掉一侧的分隔符，保持 "a, b, c" 的格式
+    // [ps, pe) 是整段（含权重括号）；被逗号拆开的 "(a, b:1.2)" 只删词本身时，
+    // 分隔符只能从没有括号的一侧删
+    function removalRange(text, s, e, ps = s, pe = e) {
+        const isSep = (c) => c === "," || c === "，" || c === "、";
+        const isSpace = (c) => c === " " || c === "\t" || c === "　";
+        let r = e;
+        while (r < text.length && isSpace(text[r])) r++;
+        let l = s;
+        while (l > 0 && isSpace(text[l - 1])) l--;
+        let pr = pe;
+        while (pr < text.length && isSpace(text[pr])) pr++;
+        let pl = ps;
+        while (pl > 0 && isSpace(text[pl - 1])) pl--;
+        const leftEdge = pl === 0 || text[pl - 1] === "\n" || isSep(text[pl - 1]);
+        const rightEdge = pr >= text.length || text[pr] === "\n" || isSep(text[pr]);
+        let range;
+        if (!leftEdge || !rightEdge) {
+            // 和 LoRA 等挤在同一段里（如 "<lora:x:1>触发词"），只删自己，不动逗号
+            range = [s, rightEdge ? e : r];
+        } else {
+            const rightSep = e === pe && isSep(text[r]);
+            const leftSep = s === ps && l > 0 && isSep(text[l - 1]);
+            let r2 = r + 1;
+            while (r2 < text.length && isSpace(text[r2])) r2++;
+            // 行尾的 "x, y," 删 y 时删前面的逗号，保留行尾逗号
+            if (rightSep && !(leftSep && (r2 >= text.length || text[r2] === "\n"))) range = [s, r2];
+            else if (leftSep) range = [l - 1, e];
+            else range = [s === ps ? l : s, e === pe ? r : e];
+        }
+        // 删完整行都空了，把换行也删掉
+        const ls = text.lastIndexOf("\n", range[0] - 1) + 1;
+        let le = text.indexOf("\n", range[1]);
+        if (le === -1) le = text.length;
+        if (!(text.slice(ls, range[0]) + text.slice(range[1], le)).trim()) {
+            if (le < text.length) return [ls, le + 1];
+            if (ls > 0) return [ls - 1, le];
+            return [0, text.length];
+        }
+        return range;
+    }
+
+    // 用 execCommand 删除，浏览器会把它记入撤销栈（Ctrl+Z 可恢复）
+    function deleteRange(textarea, s, e) {
+        suppressInput = true;
+        try {
+            textarea.focus({ preventScroll: true });
+            textarea.setSelectionRange(s, e);
+            if (!document.execCommand("delete")) {
+                const v = textarea.value;
+                textarea.value = v.slice(0, s) + v.slice(e);
+                textarea.selectionStart = textarea.selectionEnd = s;
+                textarea.dispatchEvent(new Event("input", { bubbles: true }));
+            }
+        } finally {
+            suppressInput = false;
+        }
+        hidePopup();
+        updatePreview(textarea);
+    }
+
+    function onChipClick(textarea, ev) {
+        const chip = ev.target.closest(".zhtac-chip");
+        const el = chip && chip.closest(".zhtac-preview");
+        if (!chip || !el) return;
+        // 预览与文本框不一致（理论上不会发生）时先刷新，不按旧位置操作
+        if (el._zhtacValue !== textarea.value) return updatePreview(textarea, true);
+        const item = el._zhtacItems[Number(chip.dataset.i)];
+        if (!item) return;
+        if (ev.target.closest(".zhtac-del")) {
+            const [s, e] = removalRange(textarea.value, item.delStart, item.delEnd, item.start, item.end);
+            deleteRange(textarea, s, e);
+        } else {
+            // 点标签本身：在文本框中选中对应的英文
+            textarea.focus({ preventScroll: true });
+            textarea.setSelectionRange(item.start, item.end);
+        }
+    }
+
     function previewEl(textarea) {
         const block = textarea.closest("[id$='_prompt'], [id$='_neg_prompt']") || textarea.parentElement;
         let el = block.querySelector(":scope > .zhtac-preview");
@@ -404,30 +645,64 @@
             el.className = "zhtac-preview";
             el.innerHTML = '<button type="button" class="zhtac-translate" title="把提示词中的中文翻译为标签">中→英</button><div class="zhtac-chips"></div>';
             el.querySelector(".zhtac-translate").addEventListener("click", () => translateTextarea(textarea));
+            const chips = el.querySelector(".zhtac-chips");
+            chips.addEventListener("mousedown", (ev) => { if (ev.target.closest(".zhtac-chip")) ev.preventDefault(); });
+            chips.addEventListener("click", (ev) => onChipClick(textarea, ev));
             block.appendChild(el);
         }
         return el;
     }
 
-    function updatePreview(textarea) {
-        if (!opt("zhtac_show_preview", true) || !entries || !isPromptBox(textarea)) return;
-        const el = previewEl(textarea);
-        const chips = [];
-        for (const seg of textarea.value.split(SEP)) {
-            if (!seg.trim() || /<[^>]*>/.test(seg)) continue;
-            const core = splitWeight(seg)[1].trim().replace(PINYIN_RESIDUE, "");
-            if (!core || core.toUpperCase() === "BREAK") continue;
-            if (CJK.test(core)) {
-                const e = bestTagFor(core);
-                const target = e ? e.tag : gtDone.get(core) || (opt("zhtac_google_translate", true) ? "谷歌翻译" : "?");
-                chips.push(`<span class="zhtac-chip zhtac-pending" title="点“中→英”或按 ${escapeHtml(opt("zhtac_translate_hotkey", "Alt+T"))} 转换">${escapeHtml(core)} → ${escapeHtml(target)}</span>`);
-            } else {
-                const e = byTag.get(normalizeTag(core));
-                if (e && e.zh) chips.push(`<span class="zhtac-chip" title="${escapeHtml(e.note || e.tag)}">${escapeHtml(e.zh)}</span>`);
-                else chips.push(`<span class="zhtac-chip zhtac-unknown">${escapeHtml(core)}</span>`);
-            }
+    const watched = new Set();
+
+    // Gradio、其他扩展（读取图片信息、样式、tagcomplete…）直接改 value 时不一定触发 input 事件，
+    // 拦截这个文本框的 value 赋值，保证预览始终和文本框同步
+    function watchValue(textarea) {
+        if (watched.has(textarea)) return;
+        watched.add(textarea);
+        const desc = Object.getOwnPropertyDescriptor(textarea, "value")
+            || Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
+        Object.defineProperty(textarea, "value", {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get() { return desc.get.call(this); },
+            set(v) { desc.set.call(this, v); schedulePreview(this); },
+        });
+    }
+
+    // 同一轮里多次赋值只刷新一次；不用 requestAnimationFrame，页面在后台时它不会触发
+    function schedulePreview(textarea) {
+        if (textarea._zhtacQueued) return;
+        textarea._zhtacQueued = true;
+        queueMicrotask(() => {
+            textarea._zhtacQueued = false;
+            updatePreview(textarea);
+        });
+    }
+
+    function refreshPreviews() {
+        for (const ta of watched) {
+            if (ta.isConnected) updatePreview(ta, true);
+            else watched.delete(ta);
         }
-        el.querySelector(".zhtac-chips").innerHTML = chips.join("");
+    }
+
+    function updatePreview(textarea, force) {
+        if (!opt("zhtac_show_preview", true) || !entries || !isPromptBox(textarea)) return;
+        watchValue(textarea);
+        const el = previewEl(textarea);
+        const value = textarea.value;
+        if (!force && el._zhtacValue === value) return;
+        const items = parsePrompt(value);
+        el._zhtacValue = value;
+        el._zhtacItems = items;
+        el.querySelector(".zhtac-chips").innerHTML = items
+            .map((item, i) => {
+                const { label, cls, title } = chipFor(item);
+                return `<span class="zhtac-chip ${cls}" data-i="${i}" title="${escapeHtml(title || item.core)}">${escapeHtml(label)}`
+                    + `<button type="button" class="zhtac-del" title="删除（同时从提示词中删掉）">×</button></span>`;
+            })
+            .join("");
     }
 
     // ---------- 事件 ----------
@@ -497,8 +772,7 @@
         if (lastSeen.get(ta) === sig) return;
         lastSeen.set(ta, sig);
         scheduleSearch(ta);
-        clearTimeout(ta._zhtacPreviewTimer);
-        ta._zhtacPreviewTimer = setTimeout(() => updatePreview(ta), 300);
+        schedulePreview(ta);
     }
 
     function onInput(ev) {
@@ -573,5 +847,5 @@
     else document.addEventListener("DOMContentLoaded", install);
 
     // 供调试/其他脚本使用
-    window.zhTagAutocomplete = { search, translateText, loadData, googleTranslate, untranslatedTerms };
+    window.zhTagAutocomplete = { search, translateText, loadData, googleTranslate, untranslatedTerms, parsePrompt, removalRange, chipFor };
 })();

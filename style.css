@@ -100,17 +100,62 @@
 }
 
 .zhtac-chip {
-    padding: 0 6px;
+    display: inline-flex;
+    align-items: center;
+    padding: 0 2px 0 6px;
     font-size: 12px;
     line-height: 20px;
     border-radius: 10px;
     background: var(--background-fill-secondary, #eef2ff);
     color: var(--body-text-color, #333);
+    cursor: pointer;
+}
+
+.zhtac-del {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin-left: 2px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: inherit;
+    font-size: 13px;
+    line-height: 16px;
+    opacity: 0.4;
+    cursor: pointer;
+}
+
+.zhtac-del:hover {
+    opacity: 1;
+    background: #ef4444;
+    color: #fff;
+}
+
+.zhtac-chip:has(.zhtac-del:hover) {
+    text-decoration: line-through;
 }
 
 .zhtac-pending {
     background: rgba(234, 138, 12, 0.18);
     color: #c2410c;
+}
+
+.zhtac-meta {
+    background: rgba(234, 138, 12, 0.12);
+}
+
+.zhtac-artist {
+    background: rgba(239, 68, 68, 0.14);
+}
+
+.zhtac-extra {
+    background: rgba(168, 85, 247, 0.16);
+}
+
+.zhtac-mt {
+    background: rgba(13, 148, 136, 0.14);
 }
 
 .zhtac-unknown {
