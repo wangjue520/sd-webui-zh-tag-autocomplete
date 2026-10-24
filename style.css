@@ -161,3 +161,15 @@
 .zhtac-unknown {
     opacity: 0.55;
 }
+
+.zhtac-status {
+    padding: 0 8px;
+    opacity: 0.75;
+    cursor: default;
+}
+
+.zhtac-status-error {
+    opacity: 1;
+    cursor: pointer;
+    background: rgba(239, 68, 68, 0.14);
+}

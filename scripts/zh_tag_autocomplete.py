@@ -103,6 +103,12 @@ def google_translate(text, to="en"):
 
 
 def on_app_started(_demo, app):
+    # 打印到命令行，排查“没有补全”时先看这一行：没有它说明扩展没被加载
+    if os.path.isfile(DATA_FILE):
+        print(f"[zh-tag-autocomplete] 已启用，词库 {os.path.getsize(DATA_FILE) / 1e6:.1f} MB")
+    else:
+        print(f"[zh-tag-autocomplete] 找不到词库 {DATA_FILE}，中文补全不可用，请重新安装本扩展")
+
     @app.get("/zh_tag_autocomplete/tags.json")
     async def zhtac_tags():
         return FileResponse(DATA_FILE, media_type="application/json")

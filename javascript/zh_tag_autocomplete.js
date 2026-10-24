@@ -17,6 +17,7 @@
     let byTag = new Map();
     let byZh = new Map();
     let loading = null;
+    let loadError = ""; // 词库加载失败的原因，显示在提示词框下方
 
     let popup = null;
     let state = { textarea: null, results: [], index: 0, tokenStart: 0, tokenEnd: 0 };
@@ -29,8 +30,12 @@
 
     function loadData() {
         if (loading) return loading;
+        loadError = "";
         loading = fetch(DATA_URL)
-            .then((r) => r.json())
+            .then((r) => {
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                return r.json();
+            })
             .then((rows) => {
                 entries = rows.map(([tag, cat, count, zh, syn, alias, note]) => {
                     const synArr = syn ? syn.split("|") : [];
@@ -56,6 +61,7 @@
             })
             .catch((err) => {
                 console.error("[zh-tag-autocomplete] failed to load tags", err);
+                loadError = (err && err.message) || String(err);
                 loading = null;
             });
         return loading;
@@ -623,6 +629,10 @@
         const chip = ev.target.closest(".zhtac-chip");
         const el = chip && chip.closest(".zhtac-preview");
         if (!chip || !el) return;
+        if (chip.classList.contains("zhtac-status")) { // 点状态条重试
+            loadData().then(previewAll);
+            return previewAll(); // 先显示“正在加载”
+        }
         // 预览与文本框不一致（理论上不会发生）时先刷新，不按旧位置操作
         if (el._zhtacValue !== textarea.value) return updatePreview(textarea, true);
         const item = el._zhtacItems[Number(chip.dataset.i)];
@@ -687,8 +697,37 @@
         }
     }
 
+    // 词库没加载好时在提示词框下方说明原因，否则用户只会看到“打中文没反应”
+    const statusBoxes = new Set(); // 显示着状态条的文本框，加载好后要刷新
+
+    function showLoadStatus(textarea) {
+        statusBoxes.add(textarea);
+        const el = previewEl(textarea);
+        el._zhtacValue = null; // 加载好后要重画
+        el.querySelector(".zhtac-chips").innerHTML = loadError
+            ? `<span class="zhtac-chip zhtac-status zhtac-status-error" title="按 F12 打开控制台可看详细报错">`
+                + `中文标签补全：词库加载失败（${escapeHtml(loadError)}），点这里重试</span>`
+            : '<span class="zhtac-chip zhtac-status">中文标签补全：正在加载词库…</span>';
+    }
+
+    const PROMPT_BOXES = "#txt2img_prompt textarea, #txt2img_neg_prompt textarea, #img2img_prompt textarea, #img2img_neg_prompt textarea";
+
+    function previewAll() {
+        if (!opt("zhtac_enabled", true)) return;
+        const root = typeof gradioApp === "function" ? gradioApp() : document;
+        const boxes = new Set([...root.querySelectorAll(PROMPT_BOXES), ...statusBoxes]);
+        if (entries) statusBoxes.clear();
+        if (entries && !opt("zhtac_show_preview", true)) {
+            root.querySelectorAll(".zhtac-preview").forEach((el) => el.remove()); // 去掉加载时的状态条
+            return;
+        }
+        boxes.forEach((ta) => { if (ta.isConnected) updatePreview(ta); });
+    }
+
     function updatePreview(textarea, force) {
-        if (!opt("zhtac_show_preview", true) || !entries || !isPromptBox(textarea)) return;
+        if (!isPromptBox(textarea)) return;
+        if (!entries) return showLoadStatus(textarea);
+        if (!opt("zhtac_show_preview", true)) return;
         watchValue(textarea);
         const el = previewEl(textarea);
         const value = textarea.value;
@@ -836,11 +875,9 @@
             if (isPromptBox(ev.target) && opt("zhtac_enabled", true)) loadData().then(() => updatePreview(ev.target));
         }, true);
         window.addEventListener("resize", hidePopup);
-        loadData().then(() => {
-            if (!opt("zhtac_enabled", true)) return;
-            root.querySelectorAll("#txt2img_prompt textarea, #txt2img_neg_prompt textarea, #img2img_prompt textarea, #img2img_neg_prompt textarea")
-                .forEach(updatePreview);
-        });
+        loadData().then(previewAll);
+        // 词库约 18MB，网络慢时要等一会儿；超过 1 秒还没好就先显示“正在加载”
+        setTimeout(() => { if (!entries) previewAll(); }, 1000);
     }
 
     if (typeof onUiLoaded === "function") onUiLoaded(install);
