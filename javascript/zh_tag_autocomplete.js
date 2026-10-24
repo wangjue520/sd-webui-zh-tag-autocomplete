@@ -20,7 +20,8 @@
     let loadError = ""; // 词库加载失败的原因，显示在提示词框下方
 
     let popup = null;
-    let state = { textarea: null, results: [], index: 0, tokenStart: 0, tokenEnd: 0 };
+    // dismissed：按 Esc 关掉了当前词的候选，异步返回的翻译不再把弹窗打开
+    let state = { textarea: null, results: [], index: 0, tokenStart: 0, tokenEnd: 0, dismissed: false };
     let suppressInput = false;
     let searchTimer = null;
 
@@ -757,6 +758,7 @@
             const tok = currentToken(textarea);
             if (!tok) return hidePopup();
             state.textarea = textarea;
+            state.dismissed = false;
             state.tokenStart = tok.start;
             state.tokenEnd = tok.end;
             const limit = opt("zhtac_max_results", 12);
@@ -770,7 +772,7 @@
     // 谷歌译文异步返回后并入候选：译文本身是标签时置顶该标签，另附一条“翻译”候选插入译文原文
     function addTranslation(textarea, query, limit) {
         googleTranslate(query).then((en) => {
-            if (!en || state.textarea !== textarea) return;
+            if (!en || state.textarea !== textarea || state.dismissed) return;
             const tok = currentToken(textarea);
             if (!tok || tok.text.trim() !== query || document.activeElement !== textarea) return;
             const results = state.results.filter((r) => !r.gt);
@@ -835,6 +837,11 @@
             hidePopup();
             translateTextarea(ta);
             return;
+        }
+        if (ev.key === "Escape") {
+            // 弹窗还没出来（搜索在等延迟）或翻译还没回来时按 Esc，也算关掉了这个词的候选
+            clearTimeout(searchTimer);
+            state.dismissed = true;
         }
         if (!state.results.length || state.textarea !== ta || popup.style.display === "none") return;
         const n = state.results.length;
