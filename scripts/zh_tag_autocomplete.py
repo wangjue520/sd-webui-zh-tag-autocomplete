@@ -1,5 +1,7 @@
 import json
 import os
+import threading
+import time
 import urllib.parse
 import urllib.request
 from functools import lru_cache
@@ -20,6 +22,9 @@ GOOGLE_URLS = [
 ]
 # 翻译方向 → (源语言, 目标语言)；zh 用于中文预览里把英文标签/描述译成中文
 LANGS = {"en": ("zh-CN", "en"), "zh": ("en", "zh-CN")}
+GOOGLE_TIMEOUT_SECONDS = 2.0
+DEEPSEEK_TIMEOUT_SECONDS = 4.0
+ONLINE_RETRY_SECONDS = 60
 
 
 def _opener():
@@ -62,7 +67,7 @@ def deepseek_translate(text, to="en"):
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
     # DeepSeek 国内可直连，不走代理设置（系统环境变量里的代理仍会生效）
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with urllib.request.urlopen(req, timeout=DEEPSEEK_TIMEOUT_SECONDS) as r:
         out = json.loads(r.read().decode("utf-8"))["choices"][0]["message"]["content"]
     out = out.strip().strip("\"'“”").strip()
     if not out:
@@ -71,7 +76,7 @@ def deepseek_translate(text, to="en"):
 
 
 @lru_cache(maxsize=4096)
-def translate(text, engine, to="en"):
+def _translate_cached(text, engine, to="en"):
     if engine == "DeepSeek":
         try:
             return deepseek_translate(text, to)
@@ -87,7 +92,7 @@ def google_translate(text, to="en"):
     for url, kind in GOOGLE_URLS:
         try:
             req = urllib.request.Request(url.format(q=q, sl=sl, tl=tl), headers={"User-Agent": "Mozilla/5.0"})
-            with _opener().open(req, timeout=8) as r:
+            with _opener().open(req, timeout=GOOGLE_TIMEOUT_SECONDS) as r:
                 data = json.loads(r.read().decode("utf-8"))
             if kind == "dict":
                 # ["译文"] 或 [["译文", "zh-CN"]]
@@ -100,6 +105,57 @@ def google_translate(text, to="en"):
         except Exception as e:  # noqa: BLE001
             last = e
     raise RuntimeError(f"google translate failed: {last}")
+
+
+_offline_until = 0.0
+_online_lock = threading.Lock()
+_online_attempt_lock = threading.Lock()
+
+
+def reset_online_state():
+    global _offline_until
+    with _online_lock:
+        _offline_until = 0.0
+
+
+def _online_enabled():
+    with _online_lock:
+        return time.monotonic() >= _offline_until
+
+
+def online_status():
+    with _online_lock:
+        remaining = max(0.0, _offline_until - time.monotonic())
+    return {"offline": remaining > 0, "retry_after": int(remaining + 0.999)}
+
+
+def _mark_online_failure(error):
+    global _offline_until
+    now = time.monotonic()
+    with _online_lock:
+        already_offline = now < _offline_until
+        _offline_until = now + ONLINE_RETRY_SECONDS
+    if not already_offline:
+        print(f"[zh-tag-autocomplete] 在线翻译不可用，暂时使用纯本地模式"
+              f"（{ONLINE_RETRY_SECONDS} 秒后重试）: {error}")
+
+
+def translate(text, engine, to="en"):
+    """在线失败时返回空串，由前端保留原文并继续使用本地词典。"""
+    if not _online_enabled():
+        return ""
+    try:
+        # 首个失败请求完成熔断后，其他并发请求不再逐个等待网络超时。
+        with _online_attempt_lock:
+            if not _online_enabled():
+                return ""
+            out = _translate_cached(text, engine, to)
+    except Exception as e:  # noqa: BLE001
+        _mark_online_failure(e)
+        return ""
+    if out:
+        reset_online_state()
+    return out
 
 
 def on_app_started(_demo, app):
@@ -121,12 +177,15 @@ def on_app_started(_demo, app):
             to = "en"
         enabled = _opt("zhtac_preview_translate", True) if to == "zh" else _opt("zhtac_google_translate", True)
         if not q or not enabled:
-            return JSONResponse({"text": ""})
+            return JSONResponse({"text": "", "local": True, "offline": False})
         try:
-            return JSONResponse({"text": translate(q, _opt("zhtac_translate_engine", "谷歌"), to)})
+            text = translate(q, _opt("zhtac_translate_engine", "谷歌"), to)
         except Exception as e:  # noqa: BLE001
-            print(f"[zh-tag-autocomplete] {e}")
-            return JSONResponse({"text": "", "error": str(e)}, status_code=502)
+            # 翻译接口永远正常返回，不能让增强功能变成前端错误或生成障碍。
+            print(f"[zh-tag-autocomplete] 在线翻译已跳过，继续使用本地模式: {e}")
+            _mark_online_failure(e)
+            text = ""
+        return JSONResponse({"text": text, "local": not text, **online_status()})
 
 
 def on_ui_settings():

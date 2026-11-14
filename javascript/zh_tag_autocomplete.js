@@ -145,24 +145,76 @@
         return out;
     }
 
-    // ---------- 谷歌翻译（经后端转发） ----------
+    // ---------- 机器翻译（经后端转发） ----------
 
     const gtCache = new Map(); // 中文 → Promise<译文|null>
     const gtDone = new Map(); // 中文 → 译文（已完成的，供同步读取）
+    let offlineUntil = 0;
+    let networkStatus = null;
+
+    function browserOffline() {
+        return typeof navigator !== "undefined" && navigator.onLine === false;
+    }
+
+    function isOffline() {
+        return browserOffline() || Date.now() < offlineUntil;
+    }
+
+    function updateNetworkStatus() {
+        if (typeof document === "undefined" || !document.body) return;
+        if (!isOffline()) {
+            if (networkStatus) networkStatus.style.display = "none";
+            return;
+        }
+        if (!networkStatus) {
+            networkStatus = document.createElement("div");
+            networkStatus.id = "zhtac-network-status";
+            networkStatus.setAttribute("role", "status");
+            document.body.appendChild(networkStatus);
+        }
+        networkStatus.textContent = "无网络连接，已切换本地翻译，不影响出图";
+        networkStatus.style.display = "block";
+    }
+
+    function setOffline(offline, retryAfter = 60) {
+        offlineUntil = offline ? Date.now() + Math.max(1, retryAfter) * 1000 : 0;
+        updateNetworkStatus();
+    }
+
+    function requestTranslation(url) {
+        if (isOffline()) {
+            updateNetworkStatus();
+            return Promise.resolve(null);
+        }
+        return fetch(url)
+            .then((r) => {
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                return r.json();
+            })
+            .then((j) => {
+                setOffline(!!(j && j.offline), j && j.retry_after);
+                return j;
+            })
+            .catch(() => {
+                setOffline(true);
+                return null;
+            });
+    }
 
     function googleTranslate(text) {
         text = text.trim();
-        if (!text || !opt("zhtac_google_translate", true)) return Promise.resolve(null);
+        if (!text || !opt("zhtac_google_translate", true) || isOffline()) {
+            updateNetworkStatus();
+            return Promise.resolve(null);
+        }
         if (gtCache.has(text)) return gtCache.get(text);
-        const p = fetch(`./zh_tag_autocomplete/translate?q=${encodeURIComponent(text)}`)
-            .then((r) => (r.ok ? r.json() : null))
+        const p = requestTranslation(`./zh_tag_autocomplete/translate?q=${encodeURIComponent(text)}`)
             .then((j) => {
                 const t = j && j.text ? j.text.trim().replace(/[.。]+$/, "").toLowerCase() : null;
                 if (t) gtDone.set(text, t);
-                else gtCache.delete(text); // 失败不缓存，下次重试
+                else gtCache.delete(text); // 失败不缓存，恢复网络后再试
                 return t;
-            })
-            .catch(() => { gtCache.delete(text); return null; });
+            });
         gtCache.set(text, p);
         return p;
     }
@@ -488,9 +540,7 @@
         while (zhActive < 3 && zhQueue.length) {
             const text = zhQueue.shift();
             zhActive++;
-            fetch(`./zh_tag_autocomplete/translate?to=zh&q=${encodeURIComponent(text)}`)
-                .then((r) => (r.ok ? r.json() : null))
-                .catch(() => null)
+            requestTranslation(`./zh_tag_autocomplete/translate?to=zh&q=${encodeURIComponent(text)}`)
                 .then((j) => {
                     const t = j && j.text ? j.text.trim().replace(/[。.]+$/, "") : "";
                     if (t) zhDone.set(text, t);
@@ -882,6 +932,9 @@
             if (isPromptBox(ev.target) && opt("zhtac_enabled", true)) loadData().then(() => updatePreview(ev.target));
         }, true);
         window.addEventListener("resize", hidePopup);
+        window.addEventListener("offline", () => setOffline(true));
+        window.addEventListener("online", () => setOffline(false));
+        updateNetworkStatus();
         loadData().then(previewAll);
         // 词库约 18MB，网络慢时要等一会儿；超过 1 秒还没好就先显示“正在加载”
         setTimeout(() => { if (!entries) previewAll(); }, 1000);
