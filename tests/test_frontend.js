@@ -14,6 +14,9 @@ const context = vm.createContext({
     setTimeout,
     clearTimeout,
     queueMicrotask,
+    Event: class Event {
+        constructor(type) { this.type = type; }
+    },
     opts: { zhtac_google_translate: true },
     window: {},
     document: {
@@ -56,7 +59,25 @@ async function run() {
     assert.equal(api.translateText("黑丝，断网描述乙"), "black thighhighs, 断网描述乙",
         "离线时本地词典继续翻译，未收录中文保留原文");
 
-    console.log("WebUI frontend offline tests passed");
+    // 撤回：只认完整的片段，多处时取离原位置最近的
+    assert.equal(api.locate("long hair, hair, ", "hair, ", 11), 11, "不能误伤 long hair 里的 hair");
+    assert.equal(api.locate("a, smile, b, smile, ", "smile, ", 13), 13, "有多处时取最近的");
+    assert.equal(api.locate("long hair", "hair", 5), -1, "不是完整片段就不算");
+    function undoBox(value) {
+        return { value, selectionStart: value.length, selectionEnd: value.length, scrollTop: 0, dispatchEvent: () => {}, closest: () => null, tagName: "TEXTAREA" };
+    }
+    const box = undoBox("1girl, black thighhighs, smile");
+    api.record(box, 7, "黑丝，", "black thighhighs, ");
+    api.record(box, 25, "微笑", "grin"); // 这段之后被手改成了别的，撤回时应跳过
+    assert.ok(api.undoLast(box), "应能撤回更早的一次");
+    assert.equal(box.value, "1girl, 黑丝，smile", "撤回后恢复中文，之后打的字保留");
+    assert.equal(api.undoLast(box), null, "撤完了就没有了");
+    const box2 = undoBox("(twintails:1.2), x");
+    api.record(box2, 1, "双马尾", "twintails");
+    api.undoLast(box2);
+    assert.equal(box2.value, "(双马尾:1.2), x", "权重括号里的也能撤回");
+
+    console.log("WebUI frontend tests passed");
 }
 
 run().catch((error) => {
