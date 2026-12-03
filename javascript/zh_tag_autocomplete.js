@@ -23,9 +23,56 @@
     // dismissed：按 Esc 关掉了当前词的候选，异步返回的翻译不再把弹窗打开
     let state = { textarea: null, results: [], index: 0, tokenStart: 0, tokenEnd: 0, dismissed: false };
     let suppressInput = false;
+    const lastSeen = new WeakMap(); // 文本框 → 上次处理过的内容和光标位置
     let searchTimer = null;
 
     const opt = (key, dflt) => (typeof opts !== "undefined" && opts[key] !== undefined ? opts[key] : dflt);
+
+    // ---------- 开关 ----------
+
+    // 快捷键切换总开关，并存进 WebUI 的设置
+    let toggleSeq = 0;
+    async function toggleEnabled() {
+        const on = !opt("zhtac_enabled", true);
+        const seq = ++toggleSeq;
+        opts.zhtac_enabled = on;
+        clearTimeout(searchTimer);
+        hidePopup();
+        if (on) loadData().then(previewAll);
+        else removePreviews();
+        const key = opt("zhtac_toggle_hotkey", "Alt+Q");
+        showToast(on ? "中文标签补全：已开启" : `中文标签补全：已关闭（按 ${key} 再打开）`);
+        // 设置页里的勾选框也同步，否则之后点“保存设置”会把开关改回去
+        const root = typeof gradioApp === "function" ? gradioApp() : document;
+        const box = root.querySelector("#setting_zhtac_enabled input[type=checkbox]");
+        if (box && box.checked !== on) box.click();
+        try {
+            const r = await fetch("./zh_tag_autocomplete/enabled", {
+                method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: on }),
+            });
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            const j = await r.json();
+            if (!j.saved) throw new Error(j.error || "not saved");
+        } catch (err) {
+            console.error("[zh-tag-autocomplete] failed to save setting", err);
+            if (seq === toggleSeq) showToast(`中文标签补全：已${on ? "开启" : "关闭"}，但没能存进设置，刷新页面后会还原`);
+        }
+    }
+
+    let toastEl = null;
+    let toastTimer = null;
+    function showToast(text) {
+        if (!toastEl) {
+            toastEl = document.createElement("div");
+            toastEl.id = "zhtac-toast";
+            toastEl.setAttribute("role", "status");
+            document.body.appendChild(toastEl);
+        }
+        toastEl.textContent = text;
+        toastEl.style.display = "block";
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { toastEl.style.display = "none"; }, 2500);
+    }
 
     // ---------- 数据加载与索引 ----------
 
@@ -390,13 +437,107 @@
 
     // ---------- 插入 ----------
 
-    function setValue(textarea, value, caret) {
+    // 把 [start, end) 换成 insert。优先用 execCommand：浏览器会记入撤销栈，Ctrl+Z 能恢复；
+    // 文本框没有焦点时（译文晚到）不抢焦点，直接改 value
+    function replaceRange(textarea, start, end, insert, caret) {
+        const v = textarea.value;
+        const next = v.slice(0, start) + insert + v.slice(end);
+        const scroll = textarea.scrollTop;
         suppressInput = true;
-        textarea.value = value;
-        textarea.selectionStart = textarea.selectionEnd = caret;
-        textarea.dispatchEvent(new Event("input", { bubbles: true })); // 通知 Gradio 更新
-        suppressInput = false;
+        try {
+            let done = false;
+            if (document.activeElement === textarea && document.execCommand) {
+                textarea.setSelectionRange(start, end);
+                done = insert ? document.execCommand("insertText", false, insert) : document.execCommand("delete");
+                done = done && textarea.value === next;
+            }
+            if (!done) textarea.value = next;
+            textarea.dispatchEvent(new Event("input", { bubbles: true })); // 通知界面更新
+            textarea.selectionStart = textarea.selectionEnd = caret;
+            textarea.scrollTop = scroll;
+        } finally {
+            suppressInput = false;
+        }
+        lastSeen.set(textarea, textarea.value + "|" + textarea.selectionStart); // 自己改的不再触发搜索
         updatePreview(textarea);
+    }
+
+    // ---------- 撤回 ----------
+
+    const HISTORY_LIMIT = 50;
+    const undoHistory = new WeakMap(); // 文本框 → [{start, before, after}]
+
+    function record(textarea, start, before, after) {
+        if (!before || !after || before === after) return;
+        if (!undoHistory.has(textarea)) undoHistory.set(textarea, []);
+        const list = undoHistory.get(textarea);
+        list.push({ start, before, after });
+        if (list.length > HISTORY_LIMIT) list.shift();
+    }
+
+    // 在文本里找到当初换进去的那段：前后都要是片段边界（不会误伤 "long hair" 里的 "hair"），有多处时取离原位置最近的
+    function locate(text, after, start) {
+        let best = -1;
+        for (let i = text.indexOf(after); i !== -1; i = text.indexOf(after, i + 1)) {
+            const left = text.slice(0, i).replace(/[^\S\n]+$/, "");
+            const right = text.slice(i + after.length).replace(/^[^\S\n]+/, "");
+            const okLeft = !left || /[,，、\n(\[{<>]$/.test(left) || /^[,，、\n]/.test(after);
+            const okRight = !right || /^[,，、\n)\]}:<>]/.test(right) || /[,，、\n\s]$/.test(after);
+            if (okLeft && okRight && (best === -1 || Math.abs(i - start) < Math.abs(best - start))) best = i;
+        }
+        return best;
+    }
+
+    // 撤回这个文本框的最后一次翻译 / 插入；那段之后又被手改过、找不到了，就继续往前找
+    function undoLast(textarea) {
+        const list = undoHistory.get(textarea) || [];
+        while (list.length) {
+            const r = list.pop();
+            const v = textarea.value;
+            let { before, after } = r;
+            let at = locate(v, after, r.start);
+            if (at === -1) {
+                // 只是末尾的逗号、空格被改过
+                const tail = /[,，、\s]+$/;
+                before = before.replace(tail, "");
+                after = after.replace(tail, "");
+                if (before && after) at = locate(v, after, r.start);
+            }
+            if (at === -1) continue;
+            const end = at + after.length;
+            const caret = textarea.selectionStart;
+            const delta = before.length - after.length;
+            replaceRange(textarea, at, end, before, caret >= end ? caret + delta : Math.min(caret, at + before.length));
+            return r;
+        }
+        return null;
+    }
+
+    function undoInBox(textarea) {
+        clearTimeout(searchTimer);
+        hidePopup();
+        if (!undoLast(textarea)) showToast("没有可以撤回的翻译");
+    }
+
+    // 用户按了 Ctrl+Z：浏览器会选中恢复出来的那段，接着打字就把它盖掉了，所以把光标放到末尾
+    function onNativeUndo(textarea) {
+        const { selectionStart: s, selectionEnd: e, value } = textarea;
+        if (s !== e && (undoHistory.get(textarea) || []).some((r) => r.before === value.slice(s, e))) textarea.setSelectionRange(e, e);
+    }
+
+    // 整框翻译：只替换真正变了的那几段，光标和其余内容不动
+    function applyTranslation(textarea, next) {
+        const v = textarea.value;
+        let start = 0;
+        while (start < v.length && start < next.length && v[start] === next[start]) start++;
+        while (start > 0 && !SEP.test(v[start - 1])) start--;
+        let tail = 0;
+        while (tail < v.length - start && tail < next.length - start && v[v.length - 1 - tail] === next[next.length - 1 - tail]) tail++;
+        while (tail > 0 && !SEP.test(v[v.length - tail])) tail--;
+        const end = v.length - tail;
+        const insert = next.slice(start, next.length - tail);
+        record(textarea, start, v.slice(start, end), insert);
+        replaceRange(textarea, start, end, insert, start + insert.length);
     }
 
     function choose(i) {
@@ -411,9 +552,10 @@
         after = after.slice(rest.length);
         if (opt("zhtac_append_comma", true) && !/^\s*[,，)\]}:]/.test(after)) insert += ", ";
         const before = text.slice(0, state.tokenStart);
-        setValue(ta, before + insert + after, before.length + insert.length);
         hidePopup();
         ta.focus();
+        record(ta, state.tokenStart, text.slice(state.tokenStart, state.tokenEnd) + rest, insert);
+        replaceRange(ta, state.tokenStart, text.length - after.length, insert, before.length + insert.length);
     }
 
     // ---------- 一键翻译 ----------
@@ -459,9 +601,9 @@
         if (!entries) return;
         const v = textarea.value;
         await Promise.all(untranslatedTerms(v).map(googleTranslate));
-        if (textarea.value !== v) return; // 等翻译期间用户又改了内容，放弃本次
+        if (textarea.value !== v || !opt("zhtac_enabled", true)) return; // 等翻译期间用户又改了内容或关了插件，放弃本次
         const t = translateText(v);
-        if (t !== v) setValue(textarea, t, t.length);
+        if (t !== v) applyTranslation(textarea, t);
     }
 
     // ---------- 中文预览 ----------
@@ -704,8 +846,15 @@
         if (!el) {
             el = document.createElement("div");
             el.className = "zhtac-preview";
-            el.innerHTML = '<button type="button" class="zhtac-translate" title="把提示词中的中文翻译为标签">中→英</button><div class="zhtac-chips"></div>';
+            el.innerHTML = '<button type="button" class="zhtac-translate" title="把提示词中的中文翻译为标签">中→英</button>'
+                + '<button type="button" class="zhtac-translate zhtac-undo" title="撤回上一次翻译 / 插入">撤回</button><div class="zhtac-chips"></div>';
             el.querySelector(".zhtac-translate").addEventListener("click", () => translateTextarea(textarea));
+            el.querySelector(".zhtac-undo").addEventListener("click", () => {
+                textarea.focus({ preventScroll: true });
+                undoInBox(textarea);
+            });
+            // 点按钮时光标留在文本框里，翻译后 Ctrl+Z 才能恢复
+            el.querySelectorAll(".zhtac-translate").forEach((b) => b.addEventListener("mousedown", (ev) => ev.preventDefault()));
             const chips = el.querySelector(".zhtac-chips");
             chips.addEventListener("mousedown", (ev) => { if (ev.target.closest(".zhtac-chip")) ev.preventDefault(); });
             chips.addEventListener("click", (ev) => onChipClick(textarea, ev));
@@ -763,20 +912,26 @@
 
     const PROMPT_BOXES = "#txt2img_prompt textarea, #txt2img_neg_prompt textarea, #img2img_prompt textarea, #img2img_neg_prompt textarea";
 
+    function removePreviews() {
+        const root = typeof gradioApp === "function" ? gradioApp() : document;
+        root.querySelectorAll(".zhtac-preview").forEach((el) => el.remove());
+    }
+
     function previewAll() {
         if (!opt("zhtac_enabled", true)) return;
         const root = typeof gradioApp === "function" ? gradioApp() : document;
         const boxes = new Set([...root.querySelectorAll(PROMPT_BOXES), ...statusBoxes]);
         if (entries) statusBoxes.clear();
         if (entries && !opt("zhtac_show_preview", true)) {
-            root.querySelectorAll(".zhtac-preview").forEach((el) => el.remove()); // 去掉加载时的状态条
+            removePreviews(); // 去掉加载时的状态条
             return;
         }
+        for (const ta of watched) boxes.add(ta); // ADetailer 等扩展里用过的提示词框
         boxes.forEach((ta) => { if (ta.isConnected) updatePreview(ta); });
     }
 
     function updatePreview(textarea, force) {
-        if (!isPromptBox(textarea)) return;
+        if (!isPromptBox(textarea) || !opt("zhtac_enabled", true)) return;
         if (!entries) return showLoadStatus(textarea);
         if (!opt("zhtac_show_preview", true)) return;
         watchValue(textarea);
@@ -839,10 +994,11 @@
         });
     }
 
-    function hotkeyMatches(ev) {
-        const parts = String(opt("zhtac_translate_hotkey", "Alt+T")).toLowerCase().split("+").map((s) => s.trim());
+    function hotkeyMatches(ev, id, dflt) {
+        const parts = String(opt(id, dflt)).toLowerCase().split("+").map((s) => s.trim());
         const key = parts.pop();
-        return !!key && ev.key.toLowerCase() === key
+        // Mac 上按 Option+字母，ev.key 会变成特殊字符，所以也看物理键位
+        return !!key && !!ev.key && (ev.key.toLowerCase() === key || ev.code === `Key${key.toUpperCase()}`)
             && ev.altKey === parts.includes("alt") && ev.ctrlKey === parts.includes("ctrl")
             && ev.shiftKey === parts.includes("shift");
     }
@@ -851,7 +1007,6 @@
     // 有的拼写中途失焦不会触发 compositionend，有的根本不发 composition 事件。
     // 因此不维护“正在拼写”的状态，而是在多个时机检查文本是否变化，变了就重新搜索；
     // 只在事件本身标明处于拼写中（isComposing / keyCode 229）时跳过。
-    const lastSeen = new WeakMap();
 
     function isImeEvent(ev) {
         return ev.isComposing || ev.keyCode === 229;
@@ -868,6 +1023,7 @@
 
     function onInput(ev) {
         if (isImeEvent(ev)) return; // 拼写中（文本框里是拼音），等上屏后再搜
+        if (isPromptBox(ev.target) && /^history/.test(ev.inputType || "")) onNativeUndo(ev.target);
         checkChanged(ev.target);
     }
 
@@ -881,8 +1037,14 @@
 
     function onKeyDown(ev) {
         const ta = ev.target;
-        if (!isPromptBox(ta) || !opt("zhtac_enabled", true) || isImeEvent(ev)) return; // 拼写中的按键交给输入法
-        if (hotkeyMatches(ev)) {
+        if (!isPromptBox(ta) || isImeEvent(ev)) return; // 拼写中的按键交给输入法
+        if (hotkeyMatches(ev, "zhtac_undo_hotkey", "Alt+W")) { // 关掉插件后仍能撤回之前的翻译
+            ev.preventDefault();
+            undoInBox(ta);
+            return;
+        }
+        if (!opt("zhtac_enabled", true)) return;
+        if (hotkeyMatches(ev, "zhtac_translate_hotkey", "Alt+T")) {
             ev.preventDefault();
             hidePopup();
             translateTextarea(ta);
@@ -918,6 +1080,19 @@
         const root = typeof gradioApp === "function" ? gradioApp() : document;
         root.addEventListener("input", onInput, true);
         root.addEventListener("keydown", onKeyDown, true);
+        // 开关快捷键挂在整个网页上，焦点不在提示词框里也能用
+        document.addEventListener("keydown", (ev) => {
+            if (isImeEvent(ev) || !hotkeyMatches(ev, "zhtac_toggle_hotkey", "Alt+Q")) return;
+            ev.preventDefault();
+            if (!ev.repeat) toggleEnabled();
+        }, true);
+        // 网页刚打开时拿到的是旧设置，稍后才更新；在设置页里改了开关也会走这里
+        if (typeof onOptionsChanged === "function") {
+            onOptionsChanged(() => {
+                if (opt("zhtac_enabled", true)) loadData().then(previewAll);
+                else removePreviews();
+            });
+        }
         root.addEventListener("keyup", onKeyUp, true);
         root.addEventListener("compositionstart", (ev) => { if (isPromptBox(ev.target)) hidePopup(); }, true);
         root.addEventListener("compositionend", (ev) => {
@@ -944,5 +1119,5 @@
     else document.addEventListener("DOMContentLoaded", install);
 
     // 供调试/其他脚本使用
-    window.zhTagAutocomplete = { search, translateText, loadData, googleTranslate, untranslatedTerms, parsePrompt, removalRange, chipFor };
+    window.zhTagAutocomplete = { search, record, locate, undoLast, toggleEnabled, translateText, loadData, googleTranslate, untranslatedTerms, parsePrompt, removalRange, chipFor };
 })();

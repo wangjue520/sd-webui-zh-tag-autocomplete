@@ -24,6 +24,8 @@ class App:
             return func
         return decorate
 
+    post = get
+
 
 def load_plugin():
     root = Path(__file__).resolve().parents[1]
@@ -38,6 +40,7 @@ def load_plugin():
     responses.FileResponse = lambda *args, **kwargs: SimpleNamespace(args=args, kwargs=kwargs)
     responses.JSONResponse = JSONResponse
     fastapi.responses = responses
+    fastapi.Body = lambda *args, **kwargs: None
     sys.modules["fastapi"] = fastapi
     sys.modules["fastapi.responses"] = responses
 
@@ -85,6 +88,21 @@ class OfflineFallbackTests(unittest.TestCase):
         self.assertTrue(response.content["local"])
         self.assertTrue(response.content["offline"])
         self.assertNotIn("error", response.content)
+
+    def test_toggle_route_saves_setting(self):
+        app = App()
+        self.plugin.on_app_started(None, app)
+        route = app.routes["/zh_tag_autocomplete/enabled"]
+        opts = SimpleNamespace(zhtac_enabled=True, save=mock.Mock())
+        opts.set = lambda key, value: setattr(opts, key, value)
+        shared = SimpleNamespace(opts=opts, config_filename="config.json")
+        with mock.patch.object(self.plugin, "shared", shared):
+            self.assertEqual(route(False).content, {"saved": True})
+            self.assertFalse(opts.zhtac_enabled)
+            opts.save.assert_called_once_with("config.json")
+            # --freeze-settings 时保存会报错：不能变成接口错误
+            opts.save.side_effect = AssertionError("saving settings is disabled")
+            self.assertFalse(route(True).content["saved"])
 
     def test_online_translation_recovers_after_reset(self):
         with mock.patch.object(self.plugin, "google_translate", side_effect=TimeoutError("offline")):

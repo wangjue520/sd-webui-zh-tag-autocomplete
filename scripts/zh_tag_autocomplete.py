@@ -7,6 +7,7 @@ import urllib.request
 from functools import lru_cache
 
 import gradio as gr
+from fastapi import Body
 from fastapi.responses import FileResponse, JSONResponse
 
 from modules import script_callbacks, shared
@@ -187,6 +188,18 @@ def on_app_started(_demo, app):
             text = ""
         return JSONResponse({"text": text, "local": not text, **online_status()})
 
+    # 开关快捷键：把总开关存进设置。--freeze-settings 等情况下存不了，前端会提示
+    @app.post("/zh_tag_autocomplete/enabled")
+    def zhtac_enabled(enabled: bool = Body(..., embed=True)):
+        try:
+            shared.opts.set("zhtac_enabled", enabled)
+            saved = _opt("zhtac_enabled", True) == enabled
+            if saved:
+                shared.opts.save(shared.config_filename)
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"saved": False, "error": str(e)})
+        return JSONResponse({"saved": saved})
+
 
 def on_ui_settings():
     def add(key, default, label, component=None, component_args=None):
@@ -203,6 +216,8 @@ def on_ui_settings():
     add("zhtac_show_preview", True, "在提示词框下方显示中文预览")
     add("zhtac_preview_translate", True, "中文预览里字典没有的英文（如自然语言描述）用机器翻译显示中文")
     add("zhtac_translate_hotkey", "Alt+T", "一键把提示词中的中文翻译为标签的快捷键")
+    add("zhtac_toggle_hotkey", "Alt+Q", "开关本插件的快捷键（留空则不用）")
+    add("zhtac_undo_hotkey", "Alt+W", "撤回上一次翻译 / 插入的快捷键（留空则不用）")
     add("zhtac_google_translate", True, "字典里没有的中文用机器翻译（候选中显示译文；一键翻译时自动替换）")
     add("zhtac_translate_engine", "谷歌", "翻译引擎（DeepSeek 失败时自动改用谷歌）",
         gr.Radio, {"choices": ["谷歌", "DeepSeek"]})
